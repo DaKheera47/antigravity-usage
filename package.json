@@ -10,7 +10,11 @@
     "apiVersion": 1,
     "engines": { "openchamber": ">=2.8.2" },
     "contributes": {
-      "panel": { "id": "antigravity-usage", "name": "Antigravity", "icon": "gauge" },
+      "panel": { "id": "antigravity-usage", "name": "Antigravity", "icon": "assets/gemini.svg" },
+      "providerLogos": {
+        "antigravity-acp": "assets/gemini.svg",
+        "antigravity": "assets/gemini.svg"
+      },
       "service": {
         "entry": "service.js",
         "runtime": "host",

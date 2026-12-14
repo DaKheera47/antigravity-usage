@@ -2,7 +2,7 @@
 
 OpenChamber doesn't include a built-in Antigravity quota card. This extension adds an **Antigravity** card to **Settings → Usage** (as well as Work Status, header limits, tray, and the `openchamber_usage` agent tool) by running the official Antigravity CLI (`agy usage --json`) instead of scraping local credential files.
 
-The card displays the 5-hour and weekly quota windows and reset times for both Antigravity model groups (**Gemini** and **Claude & GPT**).
+The card displays the 5-hour and weekly quota windows and reset times for both Antigravity model groups (**Gemini** and **Claude & GPT**), and also contributes the Gemini sparkle logo for the `antigravity-acp` provider across OpenChamber.
 
 ## Install
 
