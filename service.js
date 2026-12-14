@@ -1,0 +1,222 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs/promises';
+import http from 'node:http';
+import path from 'node:path';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+
+const providerId = 'ext-antigravity-usage';
+const agyTimeoutMs = 12_000;
+const maxBufferBytes = 512 * 1024;
+const maxWindows = 32;
+const maxNameLength = 128;
+const maxErrorLength = 1_500;
+
+const reservedNames = new Set(['__proto__', 'constructor', 'prototype']);
+
+const windowMeta = {
+  '5h': { label: '5h', seconds: 18_000, order: 0 },
+  daily: { label: 'Daily', seconds: 86_400, order: 1 },
+  '7d': { label: 'Weekly', seconds: 604_800, order: 2 },
+  weekly: { label: 'Weekly', seconds: 604_800, order: 2 },
+};
+
+const groupLabelAliases = new Map([
+  ['gemini models', 'Gemini'],
+  ['claude and gpt models', 'Claude & GPT'],
+]);
+
+const clampPercent = (value) => Math.min(100, Math.max(0, value));
+const truncate = (value, max) => (value.length > max ? `${value.slice(0, max - 1)}…` : value);
+const failure = (error) => ({ ok: false, configured: true, error: truncate(error, maxErrorLength), usage: null });
+
+export function formatGroupLabel(name) {
+  if (typeof name !== 'string') return '';
+  const trimmed = name.trim();
+  if (!trimmed) return '';
+  const alias = groupLabelAliases.get(trimmed.toLowerCase());
+  if (alias) return alias;
+  return trimmed.replace(/\s+models$/i, '').trim() || trimmed;
+}
+
+export function normalizeUsage(payload) {
+  const groups = payload?.command?.data?.groups;
+  if (!Array.isArray(groups)) return null;
+
+  const entries = [];
+  for (const group of groups) {
+    const groupLabel = formatGroupLabel(group?.name);
+    const buckets = Array.isArray(group?.buckets) ? group.buckets : [];
+    const sortedBuckets = buckets
+      .map((bucket, index) => ({
+        bucket,
+        index,
+        order: windowMeta[String(bucket?.window ?? '').trim().toLowerCase()]?.order ?? 9,
+      }))
+      .sort((a, b) => a.order - b.order || a.index - b.index);
+
+    for (const { bucket } of sortedBuckets) {
+      const remaining = bucket?.remaining_fraction;
+      if (typeof remaining !== 'number' || !Number.isFinite(remaining) || remaining < 0 || remaining > 1) {
+        continue;
+      }
+
+      const rawWindow = String(bucket?.window ?? '').trim().toLowerCase();
+      const meta = Object.hasOwn(windowMeta, rawWindow) ? windowMeta[rawWindow] : null;
+      const windowLabel = meta?.label ?? (typeof bucket?.window === 'string' && bucket.window.trim()
+        ? bucket.window.trim()
+        : typeof bucket?.name === 'string' && bucket.name.trim()
+          ? bucket.name.trim()
+          : '');
+      if (!windowLabel) continue;
+
+      const key = truncate(groupLabel ? `${groupLabel} (${windowLabel})` : windowLabel, maxNameLength);
+      if (!key || reservedNames.has(key)) continue;
+
+      const window = {
+        usedPercent: clampPercent((1 - remaining) * 100),
+      };
+      if (meta?.seconds) window.windowSeconds = meta.seconds;
+
+      const resetAt = typeof bucket?.reset_time === 'string' && bucket.reset_time
+        ? Date.parse(bucket.reset_time)
+        : NaN;
+      if (Number.isFinite(resetAt) && resetAt >= 0) {
+        window.resetAt = Math.trunc(resetAt);
+      }
+
+      entries.push([key, window]);
+      if (entries.length >= maxWindows) break;
+    }
+    if (entries.length >= maxWindows) break;
+  }
+
+  if (entries.length === 0) return null;
+  return { windows: Object.fromEntries(entries) };
+}
+
+export async function resolveAgyBinary(env = process.env, platform = process.platform) {
+  const candidates = [];
+  if (platform === 'win32') {
+    if (env.LOCALAPPDATA) candidates.push(path.join(env.LOCALAPPDATA, 'agy', 'bin', 'agy.exe'));
+    if (env.USERPROFILE) candidates.push(path.join(env.USERPROFILE, 'AppData', 'Local', 'agy', 'bin', 'agy.exe'));
+  } else {
+    if (env.HOME) {
+      candidates.push(path.join(env.HOME, '.local', 'bin', 'agy'));
+      candidates.push(path.join(env.HOME, '.agy', 'bin', 'agy'));
+    }
+    candidates.push('/opt/homebrew/bin/agy', '/usr/local/bin/agy');
+  }
+
+  for (const candidate of candidates) {
+    try {
+      await fs.access(candidate);
+      return candidate;
+    } catch {
+      // Try next candidate.
+    }
+  }
+  return platform === 'win32' ? 'agy.exe' : 'agy';
+}
+
+function classifyExecError(error) {
+  const combined = `${error?.stderr ?? ''}\n${error?.stdout ?? ''}\n${error?.message ?? ''}`;
+  if (error?.code === 'ENOENT') {
+    return 'Antigravity CLI (agy) was not found. Install it and add it to PATH.';
+  }
+  if (error?.killed || error?.signal === 'SIGTERM') {
+    return 'Antigravity CLI timed out while reading usage.';
+  }
+  if (/not signed in|agy(?:\.exe)?\s+login|unauthenticated|unauthorized/i.test(combined)) {
+    return 'Antigravity CLI is not signed in. Run `agy login` to sign in.';
+  }
+  const detail = String(error?.stderr || error?.stdout || error?.message || '').trim().split(/\r?\n/)[0];
+  return detail ? `Antigravity CLI failed: ${detail}` : 'Antigravity CLI failed while reading usage.';
+}
+
+export async function readUsage({ exec = execFileAsync, resolveBinary = resolveAgyBinary } = {}) {
+  const binary = await resolveBinary();
+  let stdout;
+  try {
+    ({ stdout } = await exec(binary, ['usage', '--json'], {
+      timeout: agyTimeoutMs,
+      maxBuffer: maxBufferBytes,
+      windowsHide: true,
+    }));
+  } catch (error) {
+    return failure(classifyExecError(error));
+  }
+
+  let payload;
+  try {
+    payload = JSON.parse(stdout);
+  } catch {
+    return failure('Antigravity CLI returned invalid JSON for usage.');
+  }
+
+  if (payload?.status && payload.status !== 'SUCCESS') {
+    const message = typeof payload?.response === 'string' && payload.response.trim()
+      ? payload.response.trim()
+      : `Antigravity CLI returned status ${payload.status}.`;
+    return failure(message);
+  }
+
+  const usage = normalizeUsage(payload);
+  if (!usage) return failure('Antigravity CLI returned an unrecognized usage response.');
+  return { ok: true, configured: true, usage };
+}
+
+function send(response, status, body) {
+  response.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+  response.end(JSON.stringify(body));
+}
+
+export async function handleRequest(request, response, token, deps) {
+  if (request.headers.authorization !== `Bearer ${token}`) {
+    return send(response, 401, { error: 'Unauthorized' });
+  }
+  if (request.method === 'GET' && request.url === '/health') return send(response, 200, { ok: true });
+  if (request.method !== 'POST' || request.url !== '/quota') return send(response, 404, { error: 'Not found' });
+
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of request) {
+    size += chunk.length;
+    if (size > 65_536) return send(response, 413, { error: 'Request too large' });
+    chunks.push(chunk);
+  }
+
+  let call;
+  try {
+    call = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    return send(response, 400, { error: 'Invalid JSON' });
+  }
+
+  if (
+    call?.v !== 1 ||
+    typeof call.requestId !== 'string' ||
+    call.requestId.length === 0 ||
+    call.method !== 'usage.read' ||
+    call.provider !== providerId ||
+    !call.input?.credentials ||
+    typeof call.input.credentials !== 'object' ||
+    Array.isArray(call.input.credentials)
+  ) {
+    return send(response, 400, { error: 'Invalid usage request' });
+  }
+
+  const data = await readUsage(deps);
+  send(response, 200, { ok: true, data });
+}
+
+const port = Number(process.env.OPENCHAMBER_SERVICE_PORT);
+const token = process.env.OPENCHAMBER_SERVICE_TOKEN;
+if (port && token) {
+  http.createServer((request, response) => {
+    handleRequest(request, response, token).catch(() => {
+      if (!response.headersSent) send(response, 500, { error: 'Could not read Antigravity usage' });
+    });
+  }).listen(port, '127.0.0.1');
+}

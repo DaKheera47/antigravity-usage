@@ -1,0 +1,23 @@
+{
+  "name": "antigravity-usage",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  },
+  "openchamber": {
+    "apiVersion": 1,
+    "engines": { "openchamber": ">=2.8.2" },
+    "contributes": {
+      "panel": { "id": "antigravity-usage", "name": "Antigravity", "icon": "gauge" },
+      "service": {
+        "entry": "service.js",
+        "runtime": "host",
+        "permissions": { "exec": ["agy"] },
+        "provides": ["quota"]
+      },
+      "quota": { "providers": [] }
+    }
+  }
+}
