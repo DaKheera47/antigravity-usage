@@ -1,6 +1,7 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
@@ -135,7 +136,174 @@ function classifyExecError(error) {
   return detail ? `Antigravity CLI failed: ${detail}` : 'Antigravity CLI failed while reading usage.';
 }
 
-export async function readUsage({ exec = execFileAsync, resolveBinary = resolveAgyBinary } = {}) {
+async function killWindowsProcessTree(pid) {
+  await execFileAsync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+    timeout: 5_000,
+    windowsHide: true,
+  }).catch(() => {});
+}
+
+export function runHeadlessProcess(conhostPath, args, { cwd, env, timeout }, killTree = killWindowsProcessTree) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(conhostPath, args, {
+      cwd,
+      env,
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    let settled = false;
+    let timedOut = false;
+    let killPromise;
+    let timer;
+
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (error) reject(error);
+      else resolve();
+    };
+
+    if (timeout > 0) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        killPromise = Promise.resolve(child.pid ? killTree(child.pid) : undefined)
+          .catch(() => {})
+          .finally(() => {
+            try {
+              child.kill('SIGKILL');
+            } catch {}
+          });
+      }, timeout);
+    }
+
+    child.once('error', (error) => finish(error));
+    child.once('close', async () => {
+      if (killPromise) await killPromise;
+      if (timedOut) {
+        const error = new Error('Antigravity CLI timed out while reading usage.');
+        error.killed = true;
+        error.signal = 'SIGTERM';
+        finish(error);
+        return;
+      }
+      finish(null);
+    });
+  });
+}
+
+function sanitizeEnvValue(value) {
+  const text = String(value);
+  if (/[\r\n\0"]/.test(text)) {
+    throw new Error('Command and arguments must not contain control characters or quotes.');
+  }
+  return text;
+}
+
+// Wrap agy.exe in a headless conhost session on Windows so its console allocation does not flash a window.
+// Pass binary and args via Unicode environment variables and use relative ASCII output files in cwd
+// so non-ASCII user profiles or TEMP paths are not corrupted by cmd.exe OEM codepage parsing.
+export async function execFileWindowsHeadless(
+  binary,
+  args,
+  options = {},
+  { runProcess = runHeadlessProcess, fallbackExec = execFileAsync, tmpdir = os.tmpdir } = {}
+) {
+  const tempDir = await fs.mkdtemp(path.join(tmpdir(), 'antigravity-usage-'));
+  const runCmdPath = path.join(tempDir, 'run.cmd');
+  const stdoutPath = path.join(tempDir, 'stdout.txt');
+  const stderrPath = path.join(tempDir, 'stderr.txt');
+  const codePath = path.join(tempDir, 'code.txt');
+  const winDir = process.env.WINDIR || process.env.SystemRoot || 'C:\\Windows';
+  const conhostPath = path.join(winDir, 'System32', 'conhost.exe');
+  const cmdPath = process.env.ComSpec || path.join(winDir, 'System32', 'cmd.exe');
+
+  try {
+    const cleanBinary = sanitizeEnvValue(binary);
+    const cleanArgs = args.map(sanitizeEnvValue);
+    const env = { ...(options.env ?? process.env), _AGY_BIN: cleanBinary };
+    const argRefs = cleanArgs.map((arg, index) => {
+      const key = `_AGY_A${index}`;
+      env[key] = arg;
+      return `"%${key}%"`;
+    });
+
+    const isBatch = /\.(?:cmd|bat)$/i.test(cleanBinary);
+    const invokePrefix = isBatch ? 'call "%_AGY_BIN%"' : '"%_AGY_BIN%"';
+    const commandLine = [invokePrefix, ...argRefs].join(' ');
+    const script = [
+      '@echo off',
+      'setlocal DisableDelayedExpansion',
+      `${commandLine} > stdout.txt 2> stderr.txt`,
+      '> code.txt echo %ERRORLEVEL%',
+      '',
+    ].join('\r\n');
+    await fs.writeFile(runCmdPath, script, 'utf8');
+
+    try {
+      await runProcess(conhostPath, ['--headless', cmdPath, '/d', '/c', 'run.cmd'], {
+        cwd: tempDir,
+        env,
+        timeout: options.timeout,
+      });
+    } catch (error) {
+      if (error?.killed || error?.signal === 'SIGTERM') {
+        throw error;
+      }
+      return await fallbackExec(binary, args, options);
+    }
+
+    const codeStat = await fs.stat(codePath).catch(() => null);
+    if (!codeStat) {
+      return await fallbackExec(binary, args, options);
+    }
+
+    const [stdoutStat, stderrStat] = await Promise.all([
+      fs.stat(stdoutPath).catch(() => null),
+      fs.stat(stderrPath).catch(() => null),
+    ]);
+    if (options.maxBuffer && ((stdoutStat?.size ?? 0) > options.maxBuffer || (stderrStat?.size ?? 0) > options.maxBuffer)) {
+      const error = new Error('stdout/stderr maxBuffer length exceeded');
+      error.code = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+      throw error;
+    }
+
+    const [stdout, stderr, codeRaw] = await Promise.all([
+      fs.readFile(stdoutPath, 'utf8').catch(() => ''),
+      fs.readFile(stderrPath, 'utf8').catch(() => ''),
+      fs.readFile(codePath, 'utf8').catch(() => ''),
+    ]);
+
+    const code = Number.parseInt(codeRaw.trim(), 10);
+    if (code === 9009) {
+      const error = new Error(`spawn ${binary} ENOENT`);
+      error.code = 'ENOENT';
+      error.stdout = stdout;
+      error.stderr = stderr;
+      throw error;
+    }
+    if (!Number.isInteger(code) || code !== 0) {
+      const error = new Error(`Command failed with exit code ${Number.isInteger(code) ? code : 'unknown'}`);
+      error.code = Number.isInteger(code) ? code : undefined;
+      error.stdout = stdout;
+      error.stderr = stderr;
+      throw error;
+    }
+
+    return { stdout, stderr };
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+export function defaultExec(binary, args, options, platform = process.platform) {
+  if (platform === 'win32') {
+    return execFileWindowsHeadless(binary, args, options);
+  }
+  return execFileAsync(binary, args, options);
+}
+
+export async function readUsage({ exec = defaultExec, resolveBinary = resolveAgyBinary } = {}) {
   const binary = await resolveBinary();
   let stdout;
   try {
