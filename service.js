@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
@@ -135,7 +136,81 @@ function classifyExecError(error) {
   return detail ? `Antigravity CLI failed: ${detail}` : 'Antigravity CLI failed while reading usage.';
 }
 
-export async function readUsage({ exec = execFileAsync, resolveBinary = resolveAgyBinary } = {}) {
+export function quoteCmdArg(value) {
+  return `"${String(value).replace(/"/g, '').replace(/%/g, '%%')}"`;
+}
+
+// Wrap agy.exe in a headless conhost session on Windows so its console allocation does not flash a window.
+export async function execFileWindowsHeadless(binary, args, options = {}, exec = execFileAsync) {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'antigravity-usage-'));
+  const runCmdPath = path.join(tempDir, 'run.cmd');
+  const stdoutPath = path.join(tempDir, 'stdout.txt');
+  const stderrPath = path.join(tempDir, 'stderr.txt');
+  const codePath = path.join(tempDir, 'code.txt');
+  const winDir = process.env.WINDIR || 'C:\\Windows';
+  const conhostPath = path.join(winDir, 'System32', 'conhost.exe');
+  const cmdPath = process.env.ComSpec || path.join(winDir, 'System32', 'cmd.exe');
+
+  try {
+    const commandLine = [binary, ...args].map(quoteCmdArg).join(' ');
+    const script = [
+      '@echo off',
+      `${commandLine} > ${quoteCmdArg(stdoutPath)} 2> ${quoteCmdArg(stderrPath)}`,
+      `> ${quoteCmdArg(codePath)} echo %ERRORLEVEL%`,
+      '',
+    ].join('\r\n');
+    await fs.writeFile(runCmdPath, script, 'utf8');
+
+    await exec(conhostPath, ['--headless', cmdPath, '/d', '/c', runCmdPath], {
+      timeout: options.timeout,
+      maxBuffer: options.maxBuffer,
+      windowsHide: true,
+    });
+
+    const [stdout, stderr, codeRaw] = await Promise.all([
+      fs.readFile(stdoutPath, 'utf8').catch(() => ''),
+      fs.readFile(stderrPath, 'utf8').catch(() => ''),
+      fs.readFile(codePath, 'utf8').catch(() => ''),
+    ]);
+
+    if (options.maxBuffer && (Buffer.byteLength(stdout) > options.maxBuffer || Buffer.byteLength(stderr) > options.maxBuffer)) {
+      const error = new Error('stdout/stderr maxBuffer length exceeded');
+      error.code = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+      error.stdout = stdout;
+      error.stderr = stderr;
+      throw error;
+    }
+
+    const code = Number.parseInt(codeRaw.trim(), 10);
+    if (code === 9009) {
+      const error = new Error(`spawn ${binary} ENOENT`);
+      error.code = 'ENOENT';
+      error.stdout = stdout;
+      error.stderr = stderr;
+      throw error;
+    }
+    if (!Number.isInteger(code) || code !== 0) {
+      const error = new Error(`Command failed with exit code ${Number.isInteger(code) ? code : 'unknown'}`);
+      error.code = Number.isInteger(code) ? code : undefined;
+      error.stdout = stdout;
+      error.stderr = stderr;
+      throw error;
+    }
+
+    return { stdout, stderr };
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+function defaultExec(binary, args, options) {
+  if (process.platform === 'win32') {
+    return execFileWindowsHeadless(binary, args, options);
+  }
+  return execFileAsync(binary, args, options);
+}
+
+export async function readUsage({ exec = defaultExec, resolveBinary = resolveAgyBinary } = {}) {
   const binary = await resolveBinary();
   let stdout;
   try {

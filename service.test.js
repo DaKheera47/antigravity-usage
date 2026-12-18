@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
 import http from 'node:http';
 import test from 'node:test';
-import { handleRequest, normalizeUsage, readUsage } from './service.js';
+import { execFileWindowsHeadless, handleRequest, normalizeUsage, quoteCmdArg, readUsage } from './service.js';
 
 const samplePayload = {
   conversation_id: '',
@@ -150,4 +151,37 @@ test('HTTP /health and /quota enforce bearer token and wire format', async () =>
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+test('quoteCmdArg escapes percent signs and strips embedded quotes', () => {
+  assert.equal(quoteCmdArg('C:\\Program Files\\agy"test%PATH%.exe'), '"C:\\Program Files\\agytest%%PATH%%.exe"');
+});
+
+test('execFileWindowsHeadless captures stdout and maps exit code 9009 to ENOENT', async () => {
+  const parseTargets = async (cmdPath) => {
+    const script = await fs.readFile(cmdPath, 'utf8');
+    const [, execLine, codeLine] = script.split('\r\n');
+    const outMatch = execLine.match(/> "([^"]+)" 2> "([^"]+)"$/);
+    const codeMatch = codeLine.match(/^> "([^"]+)" echo %ERRORLEVEL%$/);
+    return { stdoutPath: outMatch[1], stderrPath: outMatch[2], codePath: codeMatch[1] };
+  };
+
+  const okResult = await execFileWindowsHeadless('agy.exe', ['usage', '--json'], { windowsHide: true }, async (_bin, args) => {
+    const { stdoutPath, stderrPath, codePath } = await parseTargets(args[4]);
+    await fs.writeFile(stdoutPath, '{"ok":true}', 'utf8');
+    await fs.writeFile(stderrPath, '', 'utf8');
+    await fs.writeFile(codePath, '0\r\n', 'utf8');
+  });
+  assert.equal(okResult.stdout, '{"ok":true}');
+
+  await assert.rejects(
+    () =>
+      execFileWindowsHeadless('agy.exe', ['usage', '--json'], { windowsHide: true }, async (_bin, args) => {
+        const { stdoutPath, stderrPath, codePath } = await parseTargets(args[4]);
+        await fs.writeFile(stdoutPath, '', 'utf8');
+        await fs.writeFile(stderrPath, "'agy.exe' is not recognized", 'utf8');
+        await fs.writeFile(codePath, '9009\r\n', 'utf8');
+      }),
+    (err) => err.code === 'ENOENT'
+  );
 });
